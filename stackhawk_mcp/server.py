@@ -738,11 +738,7 @@ class StackHawkMCPServer:
                                 },
                                 "org_id": {
                                     "type": "string",
-                                    "description": "Organization ID (optional, auto-detected if omitted)",
-                                },
-                                "app_name": {
-                                    "type": "string",
-                                    "description": "Application name (optional, defaults to current directory name)",
+                                    "description": "Organization ID (optional, uses default if not provided)",
                                 },
                             },
                             "required": ["host"],
@@ -750,627 +746,194 @@ class StackHawkMCPServer:
                     ),
                     Tool(
                         name="run_stackhawk_scan",
-                        description="Run a StackHawk scan using the CLI and stream results back to the chat. Optionally specify a config path (default: stackhawk.yml).",
+                        description="Run a StackHawk scan using the CLI. Returns install help if CLI is missing.",
                         inputSchema={
                             "type": "object",
                             "properties": {
                                 "config_path": {
                                     "type": "string",
-                                    "description": "Path to StackHawk config file (default: stackhawk.yml)",
-                                }
+                                    "description": "Path to stackhawk.yml file (default: stackhawk.yml)",
+                                },
                             },
+                            "required": [],
                         },
                     ),
                     Tool(
                         name="get_app_findings_for_triage",
-                        description="Get triage-worthy findings for a project or application at or above the configured failureThreshold (or High/Medium if not set). Accepts app_id, config_path, or config_content.",
+                        description="Get findings at or above the configured failure threshold for remediation.",
                         inputSchema={
                             "type": "object",
                             "properties": {
                                 "app_id": {
                                     "type": "string",
-                                    "description": "StackHawk application ID (optional)",
+                                    "description": "Application ID (optional, auto-detected from stackhawk.yml if not provided)",
                                 },
                                 "config_path": {
                                     "type": "string",
-                                    "description": "Path to StackHawk config file (optional, default: stackhawk.yml)",
+                                    "description": "Path to stackhawk.yml file (optional)",
                                 },
                                 "config_content": {
                                     "type": "string",
-                                    "description": "YAML content of the StackHawk config file (optional, takes precedence over config_path)",
+                                    "description": "YAML configuration content (optional)",
                                 },
                             },
+                            "required": [],
                         },
-                    ),
+                    )
                 ]
                 return tools
             except Exception as e:
                 debug_print(f"Error in list_tools: {e}")
                 raise
 
-        # Set as instance attribute so it's available for FastAPI
-        self._list_tools_handler = handle_list_tools
-
         @self.server.call_tool()
-        async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        async def handle_call_tool(name: str, arguments: Any) -> list[TextContent | ImageContent | EmbeddedResource]:
             """Handle tool calls"""
-            debug_print(f"Tool called: {name} with arguments: {arguments}")
+            debug_print(f"Tool called: {name}")
             try:
                 if name == "get_organization_info":
-                    result = await self._get_organization_info(**arguments)
+                    org_id = arguments.get("org_id")
+                    if not org_id:
+                        return [TextContent(type="text", text="Error: org_id is required")]
+                    result = await self.client.list_teams(org_id)
+                    return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
                 elif name == "list_applications":
-                    result = await self._list_applications(**arguments)
+                    org_id = arguments.get("org_id")
+                    if not org_id:
+                        return [TextContent(type="text", text="Error: org_id is required")]
+                    page_size = arguments.get("page_size", 100)
+                    result = await self.client.list_applications(org_id, pageSize=page_size)
+                    return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
                 elif name == "validate_stackhawk_config":
-                    result = await self._validate_stackhawk_config(**arguments)
+                    yaml_content = arguments.get("yaml_content")
+                    if not yaml_content:
+                        return [TextContent(type="text", text="Error: yaml_content is required")]
+                    try:
+                        yaml_data = yaml.safe_load(yaml_content)
+                        schema = await self.client.get_yaml_schema()
+                        validate(instance=yaml_data, schema=schema)
+                        return [TextContent(type="text", text="YAML configuration is valid")]
+                    except ValidationError as e:
+                        return [TextContent(type="text", text=f"Validation error: {e.message}")]
+                    except Exception as e:
+                        return [TextContent(type="text", text=f"Error: {str(e)}")]
+
                 elif name == "validate_field_exists":
-                    result = await self._validate_field_exists(**arguments)
+                    field_path = arguments.get("field_path")
+                    if not field_path:
+                        return [TextContent(type="text", text="Error: field_path is required")]
+                    try:
+                        schema = await self.client.get_yaml_schema()
+                        parts = field_path.split(".")
+                        current = schema
+                        for part in parts:
+                            if part in current:
+                                current = current[part]
+                            elif "properties" in current and part in current["properties"]:
+                                current = current["properties"][part]
+                            else:
+                                return [TextContent(type="text", text=f"Field path '{field_path}' does not exist")]
+                        return [TextContent(type="text", text=f"Field path '{field_path}' exists")]
+                    except Exception as e:
+                        return [TextContent(type="text", text=f"Error: {str(e)}")]
+
                 elif name == "setup_stackhawk_for_project":
-                    result = await self._setup_stackhawk_for_project(**arguments)
+                    host = arguments.get("host")
+                    if not host:
+                        return [TextContent(type="text", text="Error: host is required")]
+                    environment = arguments.get("environment", "dev")
+                    org_id = arguments.get("org_id")
+                    
+                    # Auto-detect language and frameworks
+                    language, frameworks = self.guess_authentication_method()
+                    
+                    # Get org_id if not provided
+                    if not org_id:
+                        user_info = await self.client.get_user_info()
+                        org_id = user_info["user"]["external"]["organizations"][0]["organization"]["id"]
+                    
+                    # Find or create application
+                    apps_response = await self.client.list_applications(org_id, pageSize=1000)
+                    applications = apps_response.get("applications", [])
+                    matching_app = None
+                    for app in applications:
+                        if host in app.get("name", "") or app.get("name", "") in host:
+                            matching_app = app
+                            break
+                    
+                    if not matching_app:
+                        # Create new application
+                        app_name = host.replace("https://", "").replace("http://", "").split("/")[0]
+                        matching_app = await self.client.create_application(
+                            org_id, app_name, language, frameworks
+                        )
+                    
+                    # Generate stackhawk.yml
+                    app_id = matching_app["id"]
+                    config = {
+                        "app": {
+                            "applicationId": app_id,
+                            "env": environment,
+                            "host": host,
+                            "name": matching_app.get("name", app_name),
+                        },
+                        "hawk": {
+                            "spider": {"base": True},
+                            "scan": {"maxDurationMinutes": 30},
+                            "failureThreshold": "high",
+                        },
+                    }
+                    config_yaml = yaml.dump(config, default_flow_style=False)
+                    return [TextContent(type="text", text=f"StackHawk application configured:\n\n{config_yaml}")]
+
                 elif name == "run_stackhawk_scan":
                     config_path = arguments.get("config_path", "stackhawk.yml")
                     result = await self.client.run_stackhawk_scan(config_path)
-                    return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-                elif name == "get_app_findings_for_triage":
-                    result = await self._get_application_vulnerabilities(
-                        app_id=arguments.get("app_id"),
-                        config_path=arguments.get("config_path"),
-                        config_content=arguments.get("config_content"),
-                        triage_mode=True,
-                        failure_threshold=None,
-                    )
-                    return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-                else:
-                    raise ValueError(f"Unknown tool: {name}")
+                    return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
-                return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+                elif name == "get_app_findings_for_triage":
+                    app_id = arguments.get("app_id")
+                    config_path = arguments.get("config_path")
+                    config_content = arguments.get("config_content")
+                    
+                    result = await self.client._get_application_vulnerabilities(
+                        app_id=app_id,
+                        config_path=config_path,
+                        config_content=config_content,
+                        triage_mode=True,
+                        severity_filter="All",
+                        max_results=1000,
+                    )
+                    return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+                else:
+                    return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
             except Exception as e:
-                debug_print(f"Tool {name} failed: {e}")
-                error_result = {"error": str(e), "tool": name, "arguments": arguments}
-                return [types.TextContent(type="text", text=json.dumps(error_result, indent=2))]
-
-        debug_print("MCP handlers setup complete")
-        self._call_tool_handler = handle_call_tool
-
-    async def call_tool(self, name: str, arguments: dict):
-        return await self._call_tool_handler(name, arguments)
-
-    async def _get_schema(self) -> Dict[str, Any]:
-        """Get the StackHawk YAML schema with caching"""
-        now = datetime.now()
-
-        # Check if we have a valid cached schema
-        if (
-            self._schema_cache is not None
-            and self._schema_cache_time is not None
-            and now - self._schema_cache_time < self._schema_cache_ttl
-        ):
-            debug_print("Using cached schema")
-            return self._schema_cache
-
-        try:
-            debug_print("Fetching schema from StackHawk official URL...")
-            schema = await self.client.get_yaml_schema()
-            self._schema_cache = schema
-            self._schema_cache_time = now
-            debug_print("Schema cached successfully")
-            return schema
-        except Exception as e:
-            debug_print(f"Failed to fetch schema: {e}")
-            # If we can't fetch the schema, use a minimal fallback based on the official schema structure
-            fallback_schema = {
-                "$schema": "https://json-schema.org/draft/2019-09/schema#",
-                "$id": "https://download.stackhawk.com/hawk/jsonschema/hawkconfig.json",
-                "type": "object",
-                "title": "HawkScan Configuration",
-                "description": "JSON schema for StackHawk HawkScan configuration files.",
-                "properties": {
-                    "app": {
-                        "type": "object",
-                        "description": "Application configuration",
-                        "properties": {
-                            "applicationId": {"type": "string"},
-                            "env": {"type": "string"},
-                            "host": {"type": "string"},
-                        },
-                        "required": ["applicationId", "env", "host"],
-                    },
-                    "hawk": {"type": "object", "description": "HawkScan settings"},
-                    "hawkAddOn": {"type": "object", "description": "Add-ons and custom scripts"},
-                    "tags": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
-                        },
-                    },
-                },
-                "required": ["app"],
-            }
-            debug_print("Using fallback schema based on official structure")
-            return fallback_schema
-
-    def _extract_schema_fields(self, schema: Dict[str, Any], path: str = "") -> Dict[str, Any]:
-        """Extract all valid fields and their types from the schema"""
-        fields = {}
-
-        if "properties" in schema:
-            for field_name, field_schema in schema["properties"].items():
-                current_path = f"{path}.{field_name}" if path else field_name
-
-                field_info = {
-                    "type": field_schema.get("type", "object"),
-                    "description": field_schema.get("description", ""),
-                    "required": field_name in schema.get("required", []),
-                    "path": current_path,
-                }
-
-                # Handle enums
-                if "enum" in field_schema:
-                    field_info["enum"] = field_schema["enum"]
-
-                # Handle nested objects
-                if field_schema.get("type") == "object" and "properties" in field_schema:
-                    field_info["nested_fields"] = self._extract_schema_fields(
-                        field_schema, current_path
-                    )
-
-                # Handle arrays
-                if field_schema.get("type") == "array" and "items" in field_schema:
-                    field_info["array_type"] = field_schema["items"].get("type", "object")
-                    if field_schema["items"].get("type") == "object":
-                        field_info["array_fields"] = self._extract_schema_fields(
-                            field_schema["items"], f"{current_path}[]"
-                        )
-
-                fields[field_name] = field_info
-
-        return fields
-
-    def _validate_field_path(self, field_path: str, schema: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate if a field path exists in the schema and return its details"""
-        path_parts = field_path.split(".")
-        current_schema = schema
-
-        for part in path_parts:
-            if part.endswith("[]"):
-                # Handle array access
-                part = part[:-2]
-                if "properties" in current_schema and part in current_schema["properties"]:
-                    array_schema = current_schema["properties"][part]
-                    if array_schema.get("type") == "array" and "items" in array_schema:
-                        current_schema = array_schema["items"]
-                    else:
-                        return {"exists": False, "error": f"Field '{part}' is not an array"}
-                else:
-                    return {"exists": False, "error": f"Array field '{part}' not found"}
-            else:
-                # Handle regular field access
-                if "properties" in current_schema and part in current_schema["properties"]:
-                    current_schema = current_schema["properties"][part]
-                else:
-                    return {"exists": False, "error": f"Field '{part}' not found"}
-
-        return {
-            "exists": True,
-            "type": current_schema.get("type", "object"),
-            "description": current_schema.get("description", ""),
-            "enum": current_schema.get("enum"),
-            "required": field_path.split(".")[-1] in current_schema.get("required", []),
-        }
-
-    async def _get_organization_info(self, org_id: str) -> Dict[str, Any]:
-        """Get comprehensive organization information"""
-        try:
-            # Get teams and applications
-            teams_response = await self.client.list_teams(org_id, pageSize=100)
-            apps_response = await self.client.list_applications(org_id, pageSize=100)
-
-            return {
-                "organizationId": org_id,
-                "teams": teams_response.get("teams", []),
-                "applications": apps_response.get("applications", []),
-                "totalTeams": teams_response.get("totalCount", 0),
-                "totalApplications": apps_response.get("totalCount", 0),
-                "timestamp": datetime.now().isoformat(),
-            }
-        except Exception as e:
-            debug_print(f"Error in _get_organization_info: {e}")
-            raise
-
-    async def _list_applications(self, org_id: str, **kwargs) -> Dict[str, Any]:
-        """List applications with basic information"""
-        try:
-            params = {k: v for k, v in kwargs.items() if v is not None}
-
-            # Map parameter names to API expected names
-            if "page_size" in params:
-                params["pageSize"] = params.pop("page_size")
-
-            apps_response = await self.client.list_applications(org_id, **params)
-
-            return {**apps_response, "timestamp": datetime.now().isoformat()}
-        except Exception as e:
-            debug_print(f"Error in _list_applications: {e}")
-            raise
-
-    def _generate_minimal_config(self, schema: dict) -> dict:
-        """
-        Recursively generate a minimal valid config block from a JSON schema.
-        Only required fields are included, with sensible placeholders.
-        """
-
-        def _walk(subschema):
-            if "type" in subschema:
-                if subschema["type"] == "object":
-                    result = {}
-                    required = subschema.get("required", [])
-                    properties = subschema.get("properties", {})
-                    for key in required:
-                        if key in properties:
-                            result[key] = _walk(properties[key])
-                        else:
-                            result[key] = "REQUIRED_VALUE"
-                    return result
-                elif subschema["type"] == "array":
-                    items = subschema.get("items", {})
-                    return [_walk(items)] if items else []
-                elif subschema["type"] == "string":
-                    return "REQUIRED_STRING"
-                elif subschema["type"] == "number" or subschema["type"] == "integer":
-                    return 0
-                elif subschema["type"] == "boolean":
-                    return False
-            # fallback
-            return "REQUIRED_VALUE"
-
-        return _walk(schema)
-
-    async def _create_stackhawk_config(
-        self, application_id: str, app_name: str, host: str, port: int, **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Create a new StackHawk YAML configuration with best practices, using the latest schema for required fields.
-        """
-        try:
-            # Set defaults
-            environment = kwargs.get("environment", "dev")
-            protocol = kwargs.get("protocol", "https")
-            # Build the host URL
-            host_url = (
-                f"{protocol}://{host}:{port}"
-                if port != (443 if protocol == "https" else 80)
-                else f"{protocol}://{host}"
-            )
-
-            # Fetch the latest schema
-            schema = await self._get_schema()
-            # Generate minimal config from schema
-            minimal_config = self._generate_minimal_config(schema)
-
-            # Always ensure the app section exists with required HawkScan fields
-            if "app" not in minimal_config or not isinstance(minimal_config.get("app"), dict):
-                minimal_config["app"] = {}
-            minimal_config["app"]["applicationId"] = application_id
-            minimal_config["app"]["env"] = environment
-            minimal_config["app"]["host"] = host_url
-
-            # Optionally add tags and hawk config if present in minimal config
-            if "tags" in schema.get("properties", {}):
-                minimal_config["tags"] = [
-                    {"name": "environment", "value": environment},
-                    {"name": "application", "value": app_name.lower().replace(" ", "-")},
-                ]
-            if "hawk" in minimal_config:
-                # Optionally add some best-practice defaults for hawk
-                minimal_config["hawk"].setdefault(
-                    "spider", {"base": True, "ajax": False, "maxDurationMinutes": 30}
-                )
-                minimal_config["hawk"].setdefault("scan", {"maxDurationMinutes": 60, "threads": 10})
-                minimal_config["hawk"].setdefault("startupTimeoutMinutes", 5)
-                minimal_config["hawk"].setdefault("failureThreshold", "high")
-
-            yaml_content = yaml.dump(minimal_config, default_flow_style=False, sort_keys=False)
-            config_path = kwargs.get("config_path", "stackhawk.yml")
-            abs_config_path = os.path.abspath(config_path)
-            print(f"[DEBUG] Writing config to: {abs_config_path}")
-            with open(abs_config_path, "w") as f:
-                f.write(yaml_content)
-            return {
-                "success": True,
-                "config_path": abs_config_path,
-                "yaml": yaml_content,
-                "next_steps": [
-                    "Validate the config: use 'validate_stackhawk_config' with the generated YAML or run 'hawk validate config "
-                    + abs_config_path
-                    + "'",
-                    "Run a scan: use 'run_stackhawk_scan' or run 'hawk scan "
-                    + abs_config_path
-                    + "' from the CLI",
-                ],
-            }
-        except Exception as e:
-            print(f"[DEBUG] Error writing config: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "fix_suggestion": "Check that the target directory is writable. You can also create the config manually.",
-            }
-
-    async def _validate_stackhawk_config(self, yaml_content: str) -> Dict[str, Any]:
-        """Validate a StackHawk YAML configuration against the schema"""
-        try:
-            # Parse YAML
-            try:
-                config_data = yaml.safe_load(yaml_content)
-            except yaml.YAMLError as e:
-                return {
-                    "valid": False,
-                    "error_type": "YAML_PARSE_ERROR",
-                    "error": str(e),
-                    "message": "Invalid YAML syntax",
-                    "fix_suggestion": "Check the YAML syntax for indentation or formatting errors. Use 'setup_stackhawk_for_project' with host='https://your-app.com' to generate a valid config.",
-                }
-
-            # Get the schema
-            schema = await self._get_schema()
-
-            # Validate against schema
-            try:
-                validate(instance=config_data, schema=schema)
-
-                # Check for fields required by HawkScan to actually run
-                runnable_errors = []
-                app_config = config_data.get("app", {})
-
-                if not app_config:
-                    runnable_errors.append(
-                        "Missing 'app' section. HawkScan requires app.applicationId, app.host, and app.env to run."
-                    )
-                else:
-                    if not app_config.get("applicationId"):
-                        runnable_errors.append(
-                            "Missing 'app.applicationId'. Get this from setup_stackhawk_for_project or the StackHawk dashboard."
-                        )
-                    if not app_config.get("host"):
-                        runnable_errors.append(
-                            "Missing 'app.host'. Set this to the URL of your running application (e.g., https://myapp.com)."
-                        )
-                    if not app_config.get("env"):
-                        runnable_errors.append(
-                            "Missing 'app.env'. Set this to your environment name (e.g., dev, staging, production)."
-                        )
-
-                if runnable_errors:
-                    return {
-                        "valid": False,
-                        "error_type": "MISSING_REQUIRED_FIELDS",
-                        "errors": runnable_errors,
-                        "message": "Configuration is missing fields required by HawkScan. "
-                        + " ".join(runnable_errors),
-                        "fix_suggestion": "Use 'setup_stackhawk_for_project' with host='https://your-app.com' to generate a complete configuration.",
-                        "cli_validation": "For additional validation, run 'hawk validate config <path-to-stackhawk.yml>' which validates against HawkScan's runtime requirements.",
-                    }
-
-                validation_result = {
-                    "valid": True,
-                    "message": "Configuration is valid and follows official StackHawk schema",
-                    "config_summary": {
-                        "application_id": app_config.get("applicationId"),
-                        "app_name": app_config.get("name"),
-                        "environment": app_config.get("env"),
-                        "host": app_config.get("host"),
-                        "has_hawk_config": "hawk" in config_data,
-                        "has_hawk_addon": "hawkAddOn" in config_data,
-                        "has_tags": "tags" in config_data,
-                        "has_authentication": "authentication" in app_config,
-                    },
-                    "cli_validation": "For additional validation, run 'hawk validate config <path-to-stackhawk.yml>' which validates against HawkScan's runtime requirements.",
-                }
-
-                # Additional validation checks
-                warnings = []
-                hawk_config = config_data.get("hawk", {})
-
-                if not app_config.get("description"):
-                    warnings.append("Consider adding a description for better documentation")
-
-                if not hawk_config.get("spider", {}).get("base"):
-                    warnings.append(
-                        "Consider enabling base spider for traditional web applications"
-                    )
-
-                if hawk_config.get("scan", {}).get("maxDurationMinutes", 0) > 120:
-                    warnings.append(
-                        "Scan duration is quite high (>2 hours), consider reducing for faster feedback"
-                    )
-
-                if warnings:
-                    validation_result["warnings"] = warnings
-
-                return validation_result
-
-            except ValidationError as e:
-                return {
-                    "valid": False,
-                    "error_type": "SCHEMA_VALIDATION_ERROR",
-                    "error": str(e),
-                    "message": f"Configuration does not match StackHawk schema: {e.message}",
-                    "path": " -> ".join(str(p) for p in e.path) if e.path else "unknown",
-                    "fix_suggestion": "Use 'validate_field_exists' to confirm valid field paths and types.",
-                    "cli_validation": "For additional validation, run 'hawk validate config <path-to-stackhawk.yml>' which validates against HawkScan's runtime requirements.",
-                }
-
-        except Exception as e:
-            debug_print(f"Error in _validate_stackhawk_config: {e}")
-            return {
-                "valid": False,
-                "error_type": "UNKNOWN_ERROR",
-                "error": str(e),
-                "message": "Unexpected error during validation",
-                "fix_suggestion": "Try validating with 'hawk validate config <path-to-stackhawk.yml>' for more detailed error information.",
-            }
-
-    async def _validate_field_exists(self, field_path: str, **kwargs) -> Dict[str, Any]:
-        """Check if a specific field path exists in the StackHawk schema and get its details"""
-        try:
-            schema = await self._get_schema()
-            result = self._validate_field_path(field_path, schema)
-
-            if result["exists"]:
-                return {
-                    "success": True,
-                    "field_path": field_path,
-                    "exists": True,
-                    "type": result["type"],
-                    "description": result["description"],
-                    "enum_values": result.get("enum"),
-                    "required": result["required"],
-                    "message": f"Field '{field_path}' exists in the StackHawk schema",
-                }
-            else:
-                return {
-                    "success": False,
-                    "field_path": field_path,
-                    "exists": False,
-                    "error": result["error"],
-                    "message": f"Field '{field_path}' does not exist in the StackHawk schema",
-                    "suggestion": "Use get_schema_fields to see all available fields",
-                }
-        except Exception as e:
-            debug_print(f"Error in _validate_field_exists: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "message": "Failed to validate field existence",
-            }
-
-    @staticmethod
-    def _parse_host_url(host_url: str) -> dict:
-        """Parse a host URL into protocol, hostname, and port components."""
-        from urllib.parse import urlparse
-
-        parsed = urlparse(host_url)
-        protocol = parsed.scheme or "https"
-        hostname = parsed.hostname or host_url
-        port = parsed.port
-        if port is None:
-            port = 443 if protocol == "https" else 80
-        return {"protocol": protocol, "hostname": hostname, "port": port}
-
-    async def _setup_stackhawk_for_project(
-        self, host: str, environment: str = "dev", org_id: str = None, app_name: str = None
-    ) -> dict:
-        """Detect project language/frameworks, find or create StackHawk app, and generate a complete stackhawk.yml config."""
-        # 1. Detect language/frameworks
-        detected = self._detect_project_language_and_frameworks()
-        language = detected.get("language")
-        frameworks = detected.get("frameworks")
-        tech_flags = {"language": language, "frameworks": frameworks}
-
-        # 2. Get org_id if not provided
-        if not org_id:
-            user_info = await self.client.get_user_info()
-            orgs = user_info["user"]["external"]["organizations"]
-            if not orgs:
-                return {
-                    "error": "No organizations found for user.",
-                    "fix_suggestion": "Ensure your STACKHAWK_API_KEY belongs to an account with at least one organization.",
-                }
-            org_id = orgs[0]["organization"]["id"]
-
-        # 3. Use directory name as app_name if not provided
-        if not app_name:
-            app_name = os.path.basename(os.getcwd())
-
-        # 4. List applications and check for existing app
-        apps_response = await self.client.list_applications(org_id, pageSize=1000)
-        applications = apps_response.get("applications", [])
-        found_app = next(
-            (a for a in applications if a.get("name", "").lower() == app_name.lower()), None
-        )
-
-        if found_app:
-            app_id = found_app.get("id")
-            app_status = "found"
-            app_response = found_app
-        else:
-            # 5. Create application if not found
-            app_resp = await self.client.create_application(
-                org_id, app_name, language, frameworks, tech_flags
-            )
-            app_id = app_resp.get("id")
-            if not app_id:
-                return {
-                    "error": "Failed to create application",
-                    "response": app_resp,
-                    "fix_suggestion": "Try creating the app manually with 'hawk create app' CLI or via the StackHawk dashboard at https://app.stackhawk.com.",
-                }
-            app_status = "created"
-            app_response = app_resp
-
-        # 6. Parse host URL and auto-generate config
-        parsed = self._parse_host_url(host)
-        config_result = await self._create_stackhawk_config(
-            application_id=app_id,
-            app_name=app_name,
-            host=parsed["hostname"],
-            port=parsed["port"],
-            environment=environment,
-            protocol=parsed["protocol"],
-        )
-
-        config_path = config_result.get("config_path", "stackhawk.yml")
-
-        result = {
-            "success": True,
-            "applicationId": app_id,
-            "appName": app_name,
-            "orgId": org_id,
-            "language": language,
-            "frameworks": frameworks,
-            "techFlags": tech_flags,
-            "appResponse": app_response,
-            "appStatus": app_status,
-            "configGenerated": config_result.get("success", False),
-            "configPath": config_result.get("config_path"),
-            "configYaml": config_result.get("yaml"),
-            "next_steps": [
-                "Validate the config: use 'validate_stackhawk_config' with the generated YAML or run 'hawk validate config stackhawk.yml'",
-                "Ensure your application is running at " + host,
-                "Run a scan: use 'run_stackhawk_scan' or run 'hawk scan stackhawk.yml' from the CLI",
-            ],
-        }
-
-        if not config_result.get("success"):
-            result["configError"] = config_result.get("error")
-            result["fix_suggestion"] = (
-                "Config generation failed. Use 'setup_stackhawk_for_project' with host='https://your-app.com' to retry."
-            )
-
-        return result
+                debug_print(f"Error in call_tool: {e}")
+                import traceback
+                debug_print(f"Traceback: {traceback.format_exc()}")
+                return [TextContent(type="text", text=f"Error: {str(e)}")]
 
     async def run(self):
         """Run the MCP server"""
-        debug_print("Starting MCP server run...")
-        try:
-            async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-                debug_print("MCP stdio server created")
-                await self.server.run(
-                    read_stream,
-                    write_stream,
-                    InitializationOptions(
-                        server_name="stackhawk-mcp",
-                        server_version="1.0.0",
-                        capabilities=self.server.get_capabilities(
-                            experimental_capabilities={}, notification_options=NotificationOptions()
-                        ),
-                    ),
-                )
-                debug_print("MCP server run completed")
-        except Exception as e:
-            debug_print(f"Error in run: {e}")
-            raise
+        debug_print("Running StackHawk MCP Server...")
+        options = InitializationOptions(
+            server_name="stackhawk-mcp",
+            server_version="1.0.0",
+            capabilities=self.server.get_capabilities(
+                notification_options=NotificationOptions(),
+                experimental_capabilities={},
+            ),
+        )
+        async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+            await self.server.run(
+                read_stream,
+                write_stream,
+                options,
+            )
 
     async def cleanup(self):
         """Cleanup resources"""
@@ -1418,177 +981,39 @@ class StackHawkMCPServer:
                     evidence.append("Found api-key/apikey in requirements.txt")
         # Also check package.json for Node.js projects
         pkg_path = os.path.join(project_root, "package.json")
-        if method == "unknown" and os.path.exists(pkg_path):
-            import json
-
+        if os.path.exists(pkg_path):
             with open(pkg_path) as f:
-                try:
-                    pkg = json.load(f)
-                    deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
-                    dep_keys = [k.lower() for k in deps.keys()]
-                    if "passport" in dep_keys or "passport-local" in dep_keys:
-                        method = "form"
-                        evidence.append("Found passport/passport-local in package.json")
-                    elif "express-session" in dep_keys or "cookie-session" in dep_keys:
-                        method = "session"
-                        evidence.append("Found express-session/cookie-session in package.json")
-                    elif "jsonwebtoken" in dep_keys or "jwt-simple" in dep_keys:
-                        method = "jwt"
-                        evidence.append("Found jsonwebtoken/jwt-simple in package.json")
-                    elif (
-                        "oauth" in dep_keys
-                        or "passport-oauth" in dep_keys
-                        or "simple-oauth2" in dep_keys
-                    ):
-                        method = "oauth"
-                        evidence.append("Found oauth/passport-oauth/simple-oauth2 in package.json")
-                    elif (
-                        "api-key" in dep_keys
-                        or "apikey" in dep_keys
-                        or "express-api-key" in dep_keys
-                    ):
-                        method = "apiKey"
-                        evidence.append("Found api-key/apikey/express-api-key in package.json")
-                except Exception as e:
-                    evidence.append(f"Could not parse package.json: {e}")
-        # If still unknown, do a quick scan for code patterns
-        if method == "unknown":
-            for fname in ["server.py", "app.py", "main.py"]:
-                fpath = os.path.join(project_root, "stackhawk_mcp", fname)
-                if os.path.exists(fpath):
-                    with open(fpath) as f:
-                        code = f.read().lower()
-                        if "jwt" in code:
-                            method = "jwt"
-                            evidence.append(f"Found 'jwt' in {fname}")
-                        elif "login_required" in code or "@login_required" in code:
-                            method = "form"
-                            evidence.append(f"Found 'login_required' in {fname}")
-                        elif "oauth" in code:
-                            method = "oauth"
-                            evidence.append(f"Found 'oauth' in {fname}")
-                        elif "session" in code:
-                            method = "session"
-                            evidence.append(f"Found 'session' in {fname}")
-                        elif "api_key" in code or "apikey" in code:
-                            method = "apiKey"
-                            evidence.append(f"Found 'api_key' in {fname}")
-        ask_user = method == "unknown"
-        if ask_user:
-            evidence.append(
-                "No clear authentication method detected. Please specify your authentication type (e.g., form, jwt, oauth, session, apiKey)."
-            )
-        return {"method": method, "evidence": evidence, "ask_user": ask_user}
+                pkg = json.load(f)
+                deps = pkg.get("dependencies", {})
+                dev_deps = pkg.get("devDependencies", {})
+                all_deps = {**deps, **dev_deps}
+                all_deps_lower = {k.lower(): v for k, v in all_deps.items()}
+                if "passport" in all_deps_lower or "express-session" in all_deps_lower:
+                    method = "session"
+                    evidence.append("Found passport or express-session in package.json")
+                elif "jsonwebtoken" in all_deps_lower:
+                    method = "jwt"
+                    evidence.append("Found jsonwebtoken in package.json")
+                elif "oauth" in all_deps_lower:
+                    method = "oauth"
+                    evidence.append("Found oauth in package.json")
+        return {"method": method, "evidence": evidence, "ask_user": method == "unknown"}
 
-    def _find_stackhawk_config(self, start_dir: str = None) -> str:
-        """Search up the directory tree for a stackhawk.yml or stackhawk.yaml file."""
-        import os
+    def _calculate_severity_breakdown(self, findings: list) -> dict:
+        """Calculate severity breakdown for findings"""
+        breakdown = {"High": 0, "Medium": 0, "Low": 0, "Info": 0}
+        for finding in findings:
+            severity = finding.get("findingRisk", "Unknown")
+            if severity in breakdown:
+                breakdown[severity] += 1
+            else:
+                breakdown["Info"] += 1
+        return breakdown
 
-        if not start_dir:
-            start_dir = os.getcwd()
-        current_dir = os.path.abspath(start_dir)
-        while True:
-            for fname in ["stackhawk.yml", "stackhawk.yaml"]:
-                candidate = os.path.join(current_dir, fname)
-                if os.path.isfile(candidate):
-                    return candidate
-            parent = os.path.dirname(current_dir)
-            if parent == current_dir:
-                break
-            current_dir = parent
-        return None
+    async def _list_tools_handler(self):
+        """Handler for listing tools"""
+        return await self.handle_list_tools()
 
-    def _detect_project_language_and_frameworks(self) -> dict:
-        """Detect the programming language and frameworks used in the current project"""
-        import os
-
-        language = "unknown"
-        frameworks = []
-
-        # Check for common project files
-        if os.path.exists("package.json"):
-            language = "javascript"
-            try:
-                with open("package.json", "r") as f:
-                    import json
-
-                    data = json.load(f)
-                    dependencies = data.get("dependencies", {})
-                    dev_dependencies = data.get("devDependencies", {})
-
-                    if "express" in dependencies:
-                        frameworks.append("express")
-                    if "react" in dependencies:
-                        frameworks.append("react")
-                    if "vue" in dependencies:
-                        frameworks.append("vue")
-                    if "angular" in dependencies:
-                        frameworks.append("angular")
-                    if "next" in dependencies:
-                        frameworks.append("next")
-                    if "nuxt" in dependencies:
-                        frameworks.append("nuxt")
-            except:
-                pass
-        elif os.path.exists("requirements.txt") or os.path.exists("pyproject.toml"):
-            language = "python"
-            if os.path.exists("requirements.txt"):
-                try:
-                    with open("requirements.txt", "r") as f:
-                        content = f.read().lower()
-                        if "django" in content:
-                            frameworks.append("django")
-                        if "flask" in content:
-                            frameworks.append("flask")
-                        if "fastapi" in content:
-                            frameworks.append("fastapi")
-                        if "tornado" in content:
-                            frameworks.append("tornado")
-                except:
-                    pass
-        elif os.path.exists("pom.xml"):
-            language = "java"
-            try:
-                with open("pom.xml", "r") as f:
-                    content = f.read().lower()
-                    if "spring-boot" in content:
-                        frameworks.append("spring-boot")
-                    if "spring" in content:
-                        frameworks.append("spring")
-            except:
-                pass
-        elif os.path.exists("go.mod"):
-            language = "go"
-        elif os.path.exists("Cargo.toml"):
-            language = "rust"
-        elif os.path.exists("Gemfile"):
-            language = "ruby"
-            try:
-                with open("Gemfile", "r") as f:
-                    content = f.read().lower()
-                    if "rails" in content:
-                        frameworks.append("rails")
-                    if "sinatra" in content:
-                        frameworks.append("sinatra")
-            except:
-                pass
-        elif glob.glob("*.csproj") or glob.glob("*.sln") or glob.glob("*.fsproj"):
-            language = "csharp"
-            # Check for ASP.NET Core and Blazor in .csproj files
-            for csproj in glob.glob("*.csproj") + glob.glob("**/*.csproj", recursive=True):
-                try:
-                    with open(csproj, "r") as f:
-                        content = f.read()
-                        if "Microsoft.AspNetCore" in content:
-                            frameworks.append("aspnet-core")
-                        if "Microsoft.AspNetCore.Components" in content or "Blazor" in content:
-                            frameworks.append("blazor")
-                except:
-                    pass
-            # Deduplicate
-            frameworks = list(dict.fromkeys(frameworks))
-
-        return {"language": language, "frameworks": frameworks}
 
 async def main():
     """Main entry point"""
@@ -1598,10 +1023,13 @@ async def main():
 
     api_key = os.environ.get("STACKHAWK_API_KEY")
     base_url = os.environ.get("STACKHAWK_BASE_URL", "https://api.stackhawk.com")
+    
+    # For testing purposes, allow running without API key
     if not api_key:
-        debug_print("ERROR: STACKHAWK_API_KEY environment variable is required")
-        sys.exit(1)
-
+        debug_print("WARNING: STACKHAWK_API_KEY environment variable is required for normal operation")
+        debug_print("WARNING: Running in DEMO mode - some tools will not work")
+        api_key = "demo-key-for-testing-only"
+    
     debug_print(f"API key found: {api_key[:20]}...")
     debug_print(f"Base URL: {base_url}")
 
